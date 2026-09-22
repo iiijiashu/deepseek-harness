@@ -298,6 +298,41 @@ describe('SessionProjectionCache write policy', () => {
     await expect(ctx.sessionProjectionCache.write(clean)).rejects.toThrow('not losslessly JSON-serializable')
   })
 
+  it('keeps overlapping writes ordered when an earlier flush settles later', async () => {
+    const { ctx, root, cache } = await harness({
+      config: { writeEveryEvents: 100, writeIntervalMs: 60_000 },
+    })
+    const id = SessionId('overlapping-writes')
+    const created = whenWritten(ctx, id)
+    const session = ctx.sessions.create(id)
+    await created
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    let flushes = 0
+    const stopFlush = ctx.on('session/flush', () => {
+      flushes += 1
+      if (flushes !== 1) return
+      return new Promise<void>((resolve) => {
+        setTimeout(resolve, 10)
+      })
+    })
+
+    mark(session, ['old'])
+    const older = cache.write(session)
+    await Promise.resolve()
+    const newerMark = mark(session, ['new'])
+    const newer = cache.write(session)
+    await Promise.resolve()
+
+    await vi.advanceTimersByTimeAsync(10)
+    await Promise.all([older, newer])
+    stopFlush()
+
+    expect(flushes).toBe(2)
+    expect((await storedRows(root, id))?.['cache-test/marks'])
+      .toEqual({ ver: 1, seq: newerMark.seq, val: { marks: ['new'] } })
+  })
+
   it('plugin disposal clears armed interval timers and leaves cleaned sessions alone', async () => {
     vi.useFakeTimers()
     const { ctx, root, fiber } = await harness({ config: { writeEveryEvents: 100, writeIntervalMs: 5000 } })

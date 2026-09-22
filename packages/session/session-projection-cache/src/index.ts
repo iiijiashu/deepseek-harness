@@ -96,6 +96,7 @@ export class SessionProjectionCache extends Service {
 
   private table?: KvTable<SessionId, CheckpointRecord>
   private readonly dirty = new Map<Session, DirtyState>()
+  private readonly writeTails = new Map<SessionId, Promise<void>>()
 
   constructor(ctx: Context, public config: Config) {
     super(ctx, 'sessionProjectionCache')
@@ -243,22 +244,24 @@ export class SessionProjectionCache extends Service {
    * @param session - the live session to checkpoint.
    * @returns resolution after durability and event emission.
    */
-  async write(session: Session): Promise<void> {
+  write(session: Session): Promise<void> {
     const rows = this.ctx.sessionProjections.checkpoint(session)
     this.markClean(session)
-    // Durability barrier: the checkpoint cut was taken above, so flushing
-    // AFTER it guarantees every event inside the cut is durably logged
-    // before the cache row lands — a crash can leave the cache behind the
-    // log (longer tail replay) but never ahead of it (phantom values folded
-    // from events no stored log contains). At detach the store entry is
-    // already gone; persistence's own retirement drain covers that path and
-    // any residual overreach is caught by the cold read's anchored floor.
-    if (this.ctx.sessions.get(session.id) === session) await this.ctx.sessions.flush(session)
-    await this.put(
-      session.id,
-      identityOf(session.header, session.inheritedEventCount),
-      rows,
-    )
+    return this.enqueueWrite(session.id, async () => {
+      // Durability barrier: the checkpoint cut was taken above, so flushing
+      // AFTER it guarantees every event inside the cut is durably logged
+      // before the cache row lands — a crash can leave the cache behind the
+      // log (longer tail replay) but never ahead of it (phantom values folded
+      // from events no stored log contains). At detach the store entry is
+      // already gone; persistence's own retirement drain covers that path and
+      // any residual overreach is caught by the cold read's anchored floor.
+      if (this.ctx.sessions.get(session.id) === session) await this.ctx.sessions.flush(session)
+      await this.put(
+        session.id,
+        identityOf(session.header, session.inheritedEventCount),
+        rows,
+      )
+    })
   }
 
   /**
@@ -289,7 +292,7 @@ export class SessionProjectionCache extends Service {
     )
     // Refresh the row so the next cold read seeds from it; fail-soft and
     // fire-and-forget — a failed write-back only costs a longer tail replay.
-    void this.put(meta.id, identity, restored.checkpoint).catch((error: unknown) => {
+    void this.enqueueWrite(meta.id, () => this.put(meta.id, identity, restored.checkpoint)).catch((error: unknown) => {
       this.ctx.logger.warn(`session projection cache: cold-read write-back for "${meta.id}" failed (cache stays stale): ${String(error)}`)
     })
     return restored.snapshot
@@ -373,6 +376,18 @@ export class SessionProjectionCache extends Service {
       clearTimeout(state.timer)
       state.timer = undefined
     }
+  }
+
+  /** Serialize the complete checkpoint transaction for one session id. */
+  private enqueueWrite<T>(id: SessionId, operation: () => Promise<T>): Promise<T> {
+    const previous = this.writeTails.get(id)
+    const result = previous === undefined ? operation() : previous.then(operation)
+    const tail = result.then(() => undefined, () => undefined)
+    this.writeTails.set(id, tail)
+    void tail.then(() => {
+      if (this.writeTails.get(id) === tail) this.writeTails.delete(id)
+    })
+    return result
   }
 
   /** Replace one session's stored record with its log identity and a detached snapshot of `rows`. */
