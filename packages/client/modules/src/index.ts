@@ -14,8 +14,8 @@ import { dirname, isAbsolute, join } from 'node:path'
 import { Readable } from 'node:stream'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
-import { Service } from '@deepseek-ai/cordis'
-import type { Context } from '@deepseek-ai/cordis'
+import { Context, Service } from '@deepseek-ai/cordis'
+import type { FiberState } from '@deepseek-ai/cordis'
 import type { Entry } from '@deepseek-ai/cordis-plugin-loader'
 import type { IndexInjection } from '@deepseek-ai/dsh-host-webserver'
 import type { Principal } from '@deepseek-ai/dsh-typert-protocol'
@@ -633,6 +633,22 @@ window.__ModuleLoader__={
   return rows
 }
 
+/** Runtime mirror of Cordis `FiberState` teardown values (cross-package const enum). */
+const FIBER_DISPOSED = 4 as FiberState.DISPOSED
+const FIBER_UNLOADING = 5 as FiberState.UNLOADING
+
+function isTeardown(ctx: Context): boolean {
+  const rootFiber = ctx[Context.root].fiber
+  const ownFiber = ctx.fiber
+  return (
+    rootFiber.state === FIBER_UNLOADING ||
+    rootFiber.state === FIBER_DISPOSED ||
+    ownFiber.state === FIBER_UNLOADING ||
+    ownFiber.state === FIBER_DISPOSED ||
+    ownFiber.uid === null
+  )
+}
+
 /**
  * The web plugin table service: incremental `dsh.client` scan + wire composition
  * + bundle and package-asset route + index injection rows. Construction runs
@@ -676,6 +692,7 @@ export class ClientModuleRegistry extends Service {
     // same dirty set (Set idempotence makes the overlap harmless). An entry-less
     // fiber is a child plugin or a manual mount — never a loader row; O(1) drop.
     ctx.on('internal/plugin', (fiber) => {
+      if (isTeardown(ctx)) return
       const entryName = fiber.entry?.options.name
       if (entryName === undefined) return
       this.dirty.add(entryName)
@@ -683,6 +700,10 @@ export class ClientModuleRegistry extends Service {
       this.flushQueued = true
       queueMicrotask(() => {
         this.flushQueued = false
+        if (isTeardown(ctx)) {
+          this.dirty.clear()
+          return
+        }
         this.flush((err) => { ctx.logger.warn(err) })
       })
     })
