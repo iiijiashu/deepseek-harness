@@ -363,6 +363,25 @@ describe('client bundle activation', () => {
     expect(emptyScans).toHaveBeenCalledTimes(1)
   })
 
+  it('skips internal/plugin flushes once the root or service fiber enters teardown', async () => {
+    const names = ['@fixture/teardown-first', '@fixture/teardown-second']
+    for (const name of names) writeBuiltPackage(name, {})
+    const scans = vi.fn()
+    const { context, route } = constructWithRoute(names, { onEntries: scans })
+    await route
+    scans.mockClear()
+
+    // Case 1: microtask queued just before root disposal starts is skipped on flush.
+    emitLoaderEntryChange(context, names[0]!)
+    const disposing = context.fiber.dispose()
+    // Case 2: internal/plugin events emitted while root fiber is UNLOADING are dropped in O(1).
+    emitLoaderEntryChange(context, names[1]!)
+    await disposing
+    await Promise.resolve()
+
+    expect(scans).not.toHaveBeenCalled()
+  })
+
   it('keeps a shared source until its last same-name Loader entry unloads', async () => {
     const name = '@fixture/shared-source-owners'
     writeBuiltPackage(name, {})
